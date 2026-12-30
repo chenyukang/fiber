@@ -672,7 +672,10 @@ pub(crate) fn can_recover_failed_mpp_part(
     session: &PaymentSession,
     store: &impl ChannelActorStateStore,
 ) -> bool {
-    if !session.allow_mpp() || session.is_payment_with_router() || !session.allow_more_attempts() {
+    if session.max_parts() <= 1
+        || session.is_payment_with_router()
+        || !session.allow_more_attempts()
+    {
         return false;
     }
     let mut failed = session
@@ -2177,6 +2180,10 @@ where
         // it depends on the path finding algorithm to create how many of attempts,
         // if a payment can not be met in the network graph, an build path error will be returned
         // and no attempts be stored in the payment session and db.
+        if defer_unavailable_route {
+            // Classify only errors from this route build, not an older failed attempt.
+            session.last_error_code = None;
+        }
         let mut attempts = match self.build_payment_routes(&mut session).await {
             Ok(attempts) => attempts,
             Err(error) => {
@@ -2191,7 +2198,27 @@ where
                                     | PathFindError::TlcMinValue(_)
                             )
                         }
-                        Error::SendPaymentError(message) => message == MPP_INSUFFICIENT_ROUTES,
+                        Error::SendPaymentError(message) => {
+                            message == MPP_INSUFFICIENT_ROUTES
+                                || session.request.trampoline_context.as_ref().is_some_and(
+                                    |context| {
+                                        matches!(
+                                            session.last_error_code,
+                                            Some(
+                                                TlcErrorCode::FeeInsufficient
+                                                    | TlcErrorCode::IncorrectTlcExpiry
+                                            )
+                                        ) && context.max_outgoing_tlc_expiry.is_none_or(
+                                            |max_expiry| {
+                                                max_expiry
+                                                    > now_timestamp_as_millis_u64().saturating_add(
+                                                        session.request.final_tlc_expiry_delta,
+                                                    )
+                                            },
+                                        )
+                                    },
+                                )
+                        }
                         _ => false,
                     };
                 if unavailable_route {
